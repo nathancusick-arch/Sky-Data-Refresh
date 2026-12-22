@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import io
 import re
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -23,7 +24,19 @@ AUDIT_REQUIRED_COLUMNS = {
     "site_code",
     "auditor_internal_id",
     "auditor_name",
+    "status",
+    "date_of_visit",
 }
+
+# Only audits that have not been carried out may ever be deleted.
+REMOVABLE_STATUSES = {"unassigned", "assigned"}
+# A site with one of these already has a test on the way.
+OPEN_STATUSES = REMOVABLE_STATUSES | {"submitted"}
+APPROVED_STATUS = "approved"
+DELETED_STATUS = "deleted"
+KNOWN_STATUSES = OPEN_STATUSES | {APPROVED_STATUS, DELETED_STATUS}
+
+SKY_ACCOUNT_ID_PATTERN = r"001[A-Za-z0-9]{15}"
 
 OPS_REMOVAL_COLUMNS_BEFORE_PATCH = [
     "internal_id",
@@ -98,9 +111,31 @@ EIRCODE_COUNTRIES = {
     "ROI",
 }
 
+TOKENS_LABEL = "Tokens Overview workbook"
+TOKENS_SHEET = "MC Patches"
+
+
+AUDIT_COLUMNS_TO_KEEP = (
+    AUDIT_REQUIRED_COLUMNS
+    | set(OPS_REMOVAL_COLUMNS_BEFORE_PATCH)
+    | set(OPS_REMOVAL_COLUMNS_AFTER_PATCH)
+    | {"patch_name", "responsibility", "approval_date"}
+)
+
 
 class InputFileError(ValueError):
     """A user-facing problem with an uploaded file."""
+
+
+@dataclass
+class Comparison:
+    removals: pd.DataFrame
+    additions: pd.DataFrame
+    unchecked: pd.DataFrame
+    awaiting_report: int
+    unreadable_dates: int
+    approved_audits: int
+    unknown_statuses: list[str]
 
 
 def cell_text(value: object) -> str:
@@ -111,7 +146,9 @@ def cell_text(value: object) -> str:
     return str(value).strip()
 
 
-def read_csv_bytes(data: bytes, label: str) -> pd.DataFrame:
+def read_csv_bytes(
+    data: bytes, label: str, columns: set[str] | None = None
+) -> pd.DataFrame:
     last_error: Exception | None = None
     for encoding in ("utf-8-sig", "cp1252"):
         try:
@@ -119,6 +156,7 @@ def read_csv_bytes(data: bytes, label: str) -> pd.DataFrame:
                 io.BytesIO(data),
                 dtype=str,
                 keep_default_na=False,
+                usecols=None if columns is None else lambda name: cell_text(name) in columns,
                 encoding=encoding,
             )
             frame.columns = [cell_text(column) for column in frame.columns]
@@ -141,6 +179,7 @@ def read_excel_table(
     required: set[str],
     label: str,
     preferred_sheet: str | None = None,
+    only_sheet: str | None = None,
 ) -> pd.DataFrame:
     try:
         book = pd.ExcelFile(io.BytesIO(data), engine="openpyxl")
@@ -148,7 +187,11 @@ def read_excel_table(
         raise InputFileError(f"{label} could not be opened as an Excel workbook: {exc}") from exc
 
     sheet_names = list(book.sheet_names)
-    if preferred_sheet in sheet_names:
+    if only_sheet is not None:
+        if only_sheet not in sheet_names:
+            raise InputFileError(f"{label} does not contain a sheet named '{only_sheet}'.")
+        sheet_names = [only_sheet]
+    elif preferred_sheet in sheet_names:
         sheet_names.remove(preferred_sheet)
         sheet_names.insert(0, preferred_sheet)
 
@@ -193,7 +236,8 @@ def load_sky_data(data: bytes) -> pd.DataFrame:
 
 
 def load_audits_export(data: bytes) -> pd.DataFrame:
-    frame = read_csv_bytes(data, "Audits export")
+    # The full export has over 100 columns, so only the ones used are loaded.
+    frame = read_csv_bytes(data, "Audits export", AUDIT_COLUMNS_TO_KEEP)
     require_columns(frame, AUDIT_REQUIRED_COLUMNS, "Audits export")
     if "patch_name" not in frame.columns and "responsibility" not in frame.columns:
         raise InputFileError(
@@ -204,23 +248,69 @@ def load_audits_export(data: bytes) -> pd.DataFrame:
     frame["site_code"] = frame["site_code"].map(cell_text)
     frame["auditor_internal_id"] = frame["auditor_internal_id"].map(cell_text)
     frame["auditor_name"] = frame["auditor_name"].map(cell_text)
+    frame["status"] = frame["status"].map(lambda value: cell_text(value).lower())
     return frame
 
 
-def compare_site_codes(
-    sky: pd.DataFrame, audits: pd.DataFrame
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    sky_codes = set(sky.loc[sky["Account ID"] != "", "Account ID"])
-    audit_codes = set(audits.loc[audits["site_code"] != "", "site_code"])
+def latest_report_sunday(today: date) -> date:
+    """The last Sunday covered by Sky's weekly report, which is sent on the Monday."""
+    return today - timedelta(days=today.weekday() + 1)
 
-    removals = audits.loc[
-        (audits["site_code"] != "") & (~audits["site_code"].isin(sky_codes))
-    ].copy()
-    additions = sky.loc[
-        (sky["Account ID"] != "") & (~sky["Account ID"].isin(audit_codes))
-    ].copy()
-    additions = additions.drop_duplicates(subset=["Account ID"], keep="first")
-    return removals.reset_index(drop=True), additions.reset_index(drop=True)
+
+def compare_site_codes(
+    sky: pd.DataFrame, audits: pd.DataFrame, report_sunday: date
+) -> Comparison:
+    """Work out which audits to remove and which Sky sites need a new audit.
+
+    Sky takes a site off its list once the site's approved audit has been in the weekly
+    report. A site that is still listed after that is therefore wanted for another test.
+    """
+    sky_codes = set(sky["Account ID"])
+    status = audits["status"]
+
+    # Removals: audits not yet carried out, for sites Sky no longer lists.
+    removable = audits.loc[status.isin(REMOVABLE_STATUSES)]
+    has_account_id = removable["site_code"].str.fullmatch(SKY_ACCOUNT_ID_PATTERN).astype(bool)
+    listed = removable["site_code"].isin(sky_codes)
+    removals = removable.loc[has_account_id & ~listed]
+    unchecked = removable.loc[~has_account_id & ~listed]
+
+    # Approved audits that Sky has already seen: visited by the report's Sunday and
+    # approved by the Monday it was sent.
+    approved = audits.loc[status == APPROVED_STATUS]
+    visited = pd.to_datetime(approved["date_of_visit"], format="%d/%m/%Y", errors="coerce")
+    reported = visited <= pd.Timestamp(report_sunday)
+    unreadable = visited.isna()
+    if "approval_date" in approved.columns:
+        approved_on = pd.to_datetime(
+            approved["approval_date"], format="%d/%m/%Y", errors="coerce"
+        )
+        reported &= approved_on <= pd.Timestamp(report_sunday + timedelta(days=1))
+        unreadable |= approved_on.isna()
+
+    # Anything not deleted and not yet reported means the site is already covered.
+    # Unrecognised statuses count as covered, so they can never create a duplicate audit.
+    awaiting_codes = set(approved.loc[~reported, "site_code"])
+    active_codes = set(
+        audits.loc[~status.isin({APPROVED_STATUS, DELETED_STATUS}), "site_code"]
+    )
+    additions = sky.loc[~sky["Account ID"].isin(active_codes | awaiting_codes)]
+    additions = additions.drop_duplicates(subset=["Account ID"], keep="first").copy()
+
+    last_visit = visited.groupby(approved["site_code"]).max()
+    last_visits = additions["Account ID"].map(last_visit)
+    additions["Reason"] = last_visits.isna().map({True: "New site", False: "Re-test"})
+    additions["Last approved visit"] = last_visits.dt.strftime("%d/%m/%Y").fillna("")
+
+    return Comparison(
+        removals=removals.reset_index(drop=True),
+        additions=additions.reset_index(drop=True),
+        unchecked=unchecked.reset_index(drop=True),
+        awaiting_report=len((awaiting_codes - active_codes) & sky_codes),
+        unreadable_dates=int(unreadable.sum()),
+        approved_audits=len(approved),
+        unknown_statuses=sorted(set(status) - KNOWN_STATUSES),
+    )
 
 
 def build_ops_removals(removals: pd.DataFrame) -> pd.DataFrame:
@@ -314,25 +404,24 @@ def build_sites_upload_template(missing_sites: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_token_map(data: bytes) -> dict[str, str]:
+    # The NARV Patches sheet has the same headers, so only MC Patches may be read.
     frame = read_excel_table(
         data,
-        {"PC", "MC Region"},
-        "NARV and MC Patches workbook",
-        preferred_sheet="Overall",
+        {"postcode", "token"},
+        TOKENS_LABEL,
+        only_sheet=TOKENS_SHEET,
     )
-    require_columns(frame, {"PC", "MC Region"}, "NARV and MC Patches workbook")
 
     token_map: dict[str, str] = {}
     for _, row in frame.iterrows():
-        prefix = re.sub(r"\s+", "", cell_text(row["PC"]).upper())
-        token = cell_text(row["MC Region"])
-        if prefix and token and not token.startswith("="):
+        prefix = re.sub(r"\s+", "", cell_text(row["postcode"]).upper())
+        token = cell_text(row["token"])
+        if prefix and token:
             token_map.setdefault(prefix, token)
 
     if not token_map:
         raise InputFileError(
-            "No usable MC Region values were found on the Overall sheet. "
-            "Open the tokens workbook in Excel, recalculate and save it, then upload it again."
+            f"No usable postcode tokens were found on the {TOKENS_SHEET} sheet of the {TOKENS_LABEL}."
         )
     return token_map
 
@@ -418,11 +507,10 @@ def compact_preview(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def cached_initial_analysis(sky_bytes: bytes, audit_bytes: bytes):
+def cached_initial_analysis(sky_bytes: bytes, audit_bytes: bytes, report_sunday: date):
     sky = load_sky_data(sky_bytes)
     audits = load_audits_export(audit_bytes)
-    removals, additions = compare_site_codes(sky, audits)
-    return sky, audits, removals, additions
+    return sky, compare_site_codes(sky, audits, report_sunday)
 
 
 @st.cache_data(show_spinner=False)
@@ -450,8 +538,9 @@ def main() -> None:
     st.set_page_config(page_title="Sky Data Refresh", page_icon="🔄", layout="wide")
     st.title("Sky Data Refresh")
     st.write(
-        "Upload the latest Sky data and current audits export. Site-code matching is "
-        "case-sensitive. The app will guide you through any additional files only when needed."
+        "Upload the latest Sky data and the full audits export, with every status included. "
+        "Site-code matching is case-sensitive. The app will guide you through any additional "
+        "files only when needed."
     )
 
     date_tag = date.today().strftime("%d-%m")
@@ -469,7 +558,27 @@ def main() -> None:
             "2. Upload audits export",
             type=["csv"],
             key="audits_export",
-            help="For example: audits_benchmarker_export.csv",
+            help="Export all statuses. The app decides which audits count.",
+        )
+
+    report_sunday = st.date_input(
+        "Sky's last weekly report included visits up to and including",
+        value=latest_report_sunday(date.today()),
+        format="DD/MM/YYYY",
+        help=(
+            "Normally the most recent Sunday. Choose an earlier Sunday if Sky's data file was "
+            "sent before the latest report."
+        ),
+    )
+    with st.expander("How removals and additions are decided"):
+        st.markdown(
+            "- **Removals:** unassigned and assigned audits for sites that are no longer in the "
+            "Sky file. Submitted and approved audits are never removed.\n"
+            "- **Additions:** sites in the Sky file with no unassigned, assigned or submitted "
+            "audit. Sky takes a site off its list once its approved audit has been in the weekly "
+            "report, so a site still listed after that is treated as wanted for another test.\n"
+            "- **Not added yet:** sites whose approved audit has not been in a weekly report.\n"
+            "- Deleted audits are ignored."
         )
 
     if sky_upload is None or audits_upload is None:
@@ -478,20 +587,46 @@ def main() -> None:
 
     try:
         with st.spinner("Comparing case-sensitive site codes…"):
-            sky, audits, removals, additions = cached_initial_analysis(
-                sky_upload.getvalue(), audits_upload.getvalue()
+            sky, comparison = cached_initial_analysis(
+                sky_upload.getvalue(), audits_upload.getvalue(), report_sunday
             )
     except InputFileError as exc:
         st.error(str(exc))
         return
 
-    blank_sky_codes = int((sky["Account ID"] == "").sum())
-    blank_audit_codes = int((audits["site_code"] == "").sum())
-    if blank_sky_codes or blank_audit_codes:
+    removals = comparison.removals
+    additions = comparison.additions
+
+    if not comparison.approved_audits:
         st.warning(
-            f"Blank codes were ignored: {blank_sky_codes} in the Sky file and "
-            f"{blank_audit_codes} in the audits export."
+            "This audits export has no approved audits, so it may have been filtered. Upload the "
+            "full export, otherwise sites that were only just visited could be added again."
         )
+    if comparison.unknown_statuses:
+        st.warning(
+            "The audits export contains statuses this app does not recognise: "
+            + ", ".join(value or "(blank)" for value in comparison.unknown_statuses)
+            + ". Those audits are never removed, and their sites are not added."
+        )
+    if comparison.unreadable_dates:
+        st.warning(
+            f"{comparison.unreadable_dates:,} approved audit(s) have a visit or approval date that "
+            "is not in DD/MM/YYYY format. Their sites are not added."
+        )
+    if not comparison.unchecked.empty:
+        st.warning(
+            f"{len(comparison.unchecked):,} open audit(s) have no Sky Account ID as their site "
+            "code, so they could not be checked and are not in the removals."
+        )
+        with st.expander(f"View {len(comparison.unchecked):,} audit(s) not checked"):
+            st.dataframe(
+                compact_preview(
+                    comparison.unchecked,
+                    ["internal_id", "order_internal_id", "status", "site_code", "site_name", "site_post_code"],
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
 
     duplicate_sky_codes = int(sky["Account ID"].duplicated(keep=False).sum())
     if duplicate_sky_codes:
@@ -500,10 +635,17 @@ def main() -> None:
             "Each duplicated code is treated as one site for additions."
         )
 
-    metric_a, metric_b, metric_c = st.columns(3)
+    retests = int((additions["Reason"] == "Re-test").sum())
+    metric_a, metric_b, metric_c, metric_d = st.columns(4)
     metric_a.metric("Sky sites", f"{sky['Account ID'].nunique():,}")
     metric_b.metric("Removals", f"{len(removals):,}")
-    metric_c.metric("Additions", f"{len(additions):,}")
+    metric_c.metric("Additions: new sites", f"{len(additions) - retests:,}")
+    metric_d.metric("Additions: re-tests", f"{retests:,}")
+    if comparison.awaiting_report:
+        st.info(
+            f"{comparison.awaiting_report:,} listed site(s) have an approved audit that has not "
+            "been in a weekly report yet, so they are not added."
+        )
 
     st.subheader("Removals")
     if removals.empty:
@@ -516,6 +658,7 @@ def main() -> None:
                     ops_removals,
                     [
                         "internal_id",
+                        "status",
                         "auditor_internal_id",
                         "auditor_name",
                         "site_internal_id",
@@ -554,15 +697,23 @@ def main() -> None:
         st.dataframe(
             compact_preview(
                 additions,
-                ["Account ID", "Name", "Billing City", "Post Code", "Country"],
+                [
+                    "Account ID",
+                    "Name",
+                    "Billing City",
+                    "Post Code",
+                    "Country",
+                    "Reason",
+                    "Last approved visit",
+                ],
             ),
             use_container_width=True,
             hide_index=True,
         )
 
     st.info(
-        "Additions were found. Upload the current Sky sites export and the tokens workbook "
-        "to continue."
+        "Additions were found. Upload the current Sky sites export and the Tokens Overview "
+        "workbook to continue."
     )
     site_col, token_col = st.columns(2)
     with site_col:
@@ -574,10 +725,10 @@ def main() -> None:
         )
     with token_col:
         tokens_upload = st.file_uploader(
-            "4. Upload NARV and MC Patches workbook",
+            "4. Upload Tokens Overview workbook",
             type=["xlsx"],
             key="tokens_workbook",
-            help="The MC Region values are read from the Overall sheet.",
+            help="For example: Tokens_Overview.xlsx. Tokens are read from the MC Patches sheet.",
         )
 
     if sites_upload is None or tokens_upload is None:
