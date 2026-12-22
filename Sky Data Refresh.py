@@ -561,15 +561,7 @@ def main() -> None:
             help="Export all statuses. The app decides which audits count.",
         )
 
-    report_sunday = st.date_input(
-        "Sky's last weekly report included visits up to and including",
-        value=latest_report_sunday(date.today()),
-        format="DD/MM/YYYY",
-        help=(
-            "Normally the most recent Sunday. Choose an earlier Sunday if Sky's data file was "
-            "sent before the latest report."
-        ),
-    )
+    report_sunday = latest_report_sunday(date.today())
     with st.expander("How removals and additions are decided"):
         st.markdown(
             "- **Removals:** unassigned and assigned audits for sites that are no longer in the "
@@ -577,7 +569,8 @@ def main() -> None:
             "- **Additions:** sites in the Sky file with no unassigned, assigned or submitted "
             "audit. Sky takes a site off its list once its approved audit has been in the weekly "
             "report, so a site still listed after that is treated as wanted for another test.\n"
-            "- **Not added yet:** sites whose approved audit has not been in a weekly report.\n"
+            "- **Not added yet:** sites whose approved audit has not been in a weekly report. The "
+            f"latest report is taken to include visits up to Sunday {report_sunday:%d/%m/%Y}.\n"
             "- Deleted audits are ignored."
         )
 
